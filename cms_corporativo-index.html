@@ -1,0 +1,1329 @@
+import csv
+import io
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from functools import wraps
+from flask import Flask, render_template_string, request, redirect, url_for, session, flash, Response
+from werkzeug.security import generate_password_hash, check_password_hash
+
+# ==============================================================================
+# CAMADA 9: CONFIGURAÇÃO
+# ==============================================================================
+SECRET_KEY = os.getenv("SECRET_KEY", "cms-energia-chave-corporativa-2026")
+DB_PATH = os.getenv("SQLITE_PATH", "cms_energia_corporativo.db")
+META_DIARIA_OT = int(os.getenv("META_DIARIA_OT", "150"))
+HOST = os.getenv("HOST", "0.0.0.0")
+PORT = int(os.getenv("PORT", "5000"))
+
+app = Flask(__name__)
+app.config["SECRET_KEY"] = SECRET_KEY
+
+# ==============================================================================
+# CAMADA 6: MATRIZ CORPORATIVA DE PERMISSÕES POR FUNÇÃO
+# ==============================================================================
+PERMISSOES_POR_PERFIL = {
+    "operador_ot": {
+        "lancar_ot",
+        "ver_produtividade",
+    },
+    "inspetor": {
+        "lancar_ot",
+        "validar_ot",
+        "gerir_contadores",
+        "ver_produtividade",
+    },
+    "supervisor": {
+        "lancar_ot",
+        "validar_ot",
+        "gerir_contadores",
+        "ver_produtividade",
+        "ver_auditoria",
+        "exportar_dados",
+    },
+    "vendas_faturas": {
+        "gerir_faturas",
+        "ver_contratos",
+        "exportar_dados",
+    },
+    "auditor": {
+        "ver_produtividade",
+        "ver_auditoria",
+        "ver_contratos",
+        "exportar_dados",
+    },
+    "admin": {
+        "lancar_ot",
+        "validar_ot",
+        "gerir_contadores",
+        "gerir_faturas",
+        "ver_contratos",
+        "ver_produtividade",
+        "ver_auditoria",
+        "exportar_dados",
+        "gerir_utilizadores",
+    },
+}
+
+DESCRICAO_PERFIS = {
+    "operador_ot": "Operador de OTs (Lançamento de Ordens de Trabalho)",
+    "inspetor": "Inspetor Técnico (OTs, Anomalias e Contadores)",
+    "supervisor": "Supervisor Operacional (Validação OTs, Stock e Equipa)",
+    "vendas_faturas": "Vendas & Faturação (Contratos, Faturas, Pagamentos e Recargas)",
+    "auditor": "Auditor Corporativo (Consulta de Auditoria e Relatórios)",
+    "admin": "Administrador Geral (Controlo Total e Credenciais)",
+}
+
+# ==============================================================================
+# CAMADA 5: BASE DE DADOS E ESQUEMA COMPLETO
+# ==============================================================================
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS utilizadores (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username VARCHAR(80) UNIQUE NOT NULL,
+    nome_completo VARCHAR(150) NOT NULL,
+    senha_hash TEXT NOT NULL,
+    perfil VARCHAR(30) NOT NULL CHECK (perfil IN ('operador_ot', 'inspetor', 'supervisor', 'vendas_faturas', 'auditor', 'admin')),
+    asc_zona VARCHAR(100),
+    ativo INTEGER NOT NULL DEFAULT 1,
+    criado_em TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS clientes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    codigo_cliente VARCHAR(40) UNIQUE NOT NULL,
+    nome VARCHAR(180) NOT NULL,
+    documento_nuit VARCHAR(40) UNIQUE,
+    telefone VARCHAR(40),
+    tipo_cliente VARCHAR(30) NOT NULL CHECK (tipo_cliente IN ('Domestico', 'Comercial', 'Industrial', 'Publico')),
+    criado_em TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS pontos_fornecimento (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    codigo_ponto VARCHAR(50) UNIQUE NOT NULL,
+    asc_zona VARCHAR(100) NOT NULL,
+    bairro VARCHAR(120) NOT NULL,
+    poste_ramal VARCHAR(80),
+    criado_em TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS contadores (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    numero_serie VARCHAR(60) UNIQUE NOT NULL,
+    modelo VARCHAR(80),
+    tipo VARCHAR(20) NOT NULL CHECK (tipo IN ('Pre_Pago', 'Pos_Pago', 'Smart')),
+    estado VARCHAR(25) NOT NULL CHECK (estado IN ('Em_Stock', 'Alocado_Tecnico', 'Instalado', 'Retirado', 'Avariado', 'Abatido')),
+    ultima_leitura REAL NOT NULL DEFAULT 0.00,
+    atualizado_em TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS contratos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    numero_contrato VARCHAR(50) UNIQUE NOT NULL,
+    cliente_id INTEGER NOT NULL REFERENCES clientes(id),
+    ponto_id INTEGER NOT NULL REFERENCES pontos_fornecimento(id),
+    contador_atual_id INTEGER UNIQUE REFERENCES contadores(id),
+    tarifa VARCHAR(40) NOT NULL,
+    estado VARCHAR(25) NOT NULL CHECK (estado IN ('Ativo', 'Cortado', 'Suspenso', 'Encerrado')),
+    data_inicio DATE NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS materiais_stock (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    codigo_item VARCHAR(50) UNIQUE NOT NULL,
+    descricao VARCHAR(150) NOT NULL,
+    unidade VARCHAR(20) NOT NULL,
+    quantidade_disponivel REAL NOT NULL DEFAULT 0.00 CHECK (quantidade_disponivel >= 0),
+    asc_zona VARCHAR(100) NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ordens_trabalho (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    numero_ot VARCHAR(50) UNIQUE NOT NULL,
+    contrato_id INTEGER NOT NULL REFERENCES contratos(id),
+    tipo_servico VARCHAR(30) NOT NULL CHECK (tipo_servico IN ('Ligacao_Nova', 'Inspecao', 'Troca_Contador', 'Corte', 'Religacao', 'Manutencao')),
+    codigo_anomalia VARCHAR(40) NOT NULL DEFAULT 'SEM_ANOMALIA',
+    contador_retirado_id INTEGER REFERENCES contadores(id),
+    contador_instalado_id INTEGER REFERENCES contadores(id),
+    leitura_registada REAL,
+    selos_aplicados TEXT,
+    observacoes TEXT,
+    estado VARCHAR(25) NOT NULL CHECK (estado IN ('Aberta', 'Em_Execucao', 'Aguarda_Validacao', 'Devolvida', 'Concluida', 'Cancelada')),
+    lancado_por VARCHAR(80) NOT NULL,
+    validado_por VARCHAR(80),
+    data_abertura TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    data_conclusao TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS faturas_movimentos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    contrato_id INTEGER NOT NULL REFERENCES contratos(id),
+    referencia_doc VARCHAR(60) UNIQUE NOT NULL,
+    tipo_movimento VARCHAR(30) NOT NULL CHECK (tipo_movimento IN ('Fatura', 'Pagamento', 'Recarga', 'Multa_Anomalia', 'Ajuste')),
+    valor REAL NOT NULL CHECK (valor >= 0),
+    estado VARCHAR(25) NOT NULL CHECK (estado IN ('Pendente', 'Pago', 'Cancelado')),
+    registado_por VARCHAR(80) NOT NULL,
+    data_movimento TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS auditoria_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entidade VARCHAR(60) NOT NULL,
+    chave_entidade VARCHAR(80) NOT NULL,
+    acao VARCHAR(50) NOT NULL,
+    dados_antes TEXT,
+    dados_depois TEXT,
+    executado_por VARCHAR(80) NOT NULL,
+    data_hora TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_ot_data_operador ON ordens_trabalho (data_conclusao, lancado_por);
+CREATE INDEX IF NOT EXISTS idx_ot_contrato ON ordens_trabalho (contrato_id);
+CREATE INDEX IF NOT EXISTS idx_auditoria_entidade ON auditoria_logs (entidade, chave_entidade);
+"""
+
+
+@contextmanager
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db():
+    with get_db() as conn:
+        conn.executescript(SCHEMA_SQL)
+        cur = conn.execute("SELECT id FROM utilizadores WHERE username = 'admin'")
+        if not cur.fetchone():
+            conn.execute(
+                """
+                INSERT INTO utilizadores (username, nome_completo, senha_hash, perfil, asc_zona, ativo)
+                VALUES (?, ?, ?, ?, ?, 1)
+                """,
+                ("admin", "Administrador Corporativo", generate_password_hash("Admin@2026"), "admin", "Sede / Geral"),
+            )
+        # Dados iniciais mínimos para permitir testar contratos e contadores imediatamente
+        cur_cli = conn.execute("SELECT id FROM clientes LIMIT 1")
+        if not cur_cli.fetchone():
+            conn.execute(
+                "INSERT INTO clientes (codigo_cliente, nome, documento_nuit, telefone, tipo_cliente) VALUES (?, ?, ?, ?, ?)",
+                ("CLI-0001", "Cliente Exemplo Boane", "400123456", "840000001", "Domestico"),
+            )
+            conn.execute(
+                "INSERT INTO pontos_fornecimento (codigo_ponto, asc_zona, bairro, poste_ramal) VALUES (?, ?, ?, ?)",
+                ("PT-0001", "ASC Boane", "Tchumene 2", "P-104/R2"),
+            )
+            conn.execute(
+                "INSERT INTO contadores (numero_serie, modelo, tipo, estado, ultima_leitura) VALUES (?, ?, ?, ?, ?)",
+                ("CNT-10001", "Hexing HXE110", "Pre_Pago", "Instalado", 120.5),
+            )
+            conn.execute(
+                "INSERT INTO contadores (numero_serie, modelo, tipo, estado, ultima_leitura) VALUES (?, ?, ?, ?, ?)",
+                ("CNT-10002", "Landis+Gyr E450", "Pre_Pago", "Em_Stock", 0.0),
+            )
+            conn.execute(
+                """
+                INSERT INTO contratos (numero_contrato, cliente_id, ponto_id, contador_atual_id, tarifa, estado, data_inicio)
+                VALUES ('CTR-2026-001', 1, 1, 1, 'Domestica_Social', 'Ativo', '2026-01-01')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO materiais_stock (codigo_item, descricao, unidade, quantidade_disponivel, asc_zona)
+                VALUES ('MAT-01', 'Cabo Concêntrico 2x16mm', 'Metro', 500, 'ASC Boane')
+                """
+            )
+
+
+# ==============================================================================
+# CAMADA 7: AUDITORIA CENTRALIZADA
+# ==============================================================================
+def registar_auditoria(conn, entidade, chave, acao, antes, depois, executado_por):
+    conn.execute(
+        """
+        INSERT INTO auditoria_logs (entidade, chave_entidade, acao, dados_antes, dados_depois, executado_por)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            entidade,
+            str(chave),
+            acao,
+            json.dumps(antes, ensure_ascii=False, default=str) if antes is not None else None,
+            json.dumps(depois, ensure_ascii=False, default=str) if depois is not None else None,
+            executado_por,
+        ),
+    )
+
+
+# ==============================================================================
+# CAMADA 6: DECORADORES DE AUTENTICAÇÃO E BLOQUEIO POR FUNÇÃO
+# ==============================================================================
+def tem_permissao(user, permissao):
+    if not user:
+        return False
+    return permissao in PERMISSOES_POR_PERFIL.get(user.get("perfil", ""), set())
+
+
+@app.context_processor
+def inject_helpers():
+    user = session.get("utilizador")
+    return {
+        "user": user,
+        "pode": lambda perm: tem_permissao(user, perm),
+        "descricao_perfis": DESCRICAO_PERFIS,
+        "meta_diaria": META_DIARIA_OT,
+    }
+
+
+def login_obrigatorio(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if "utilizador" not in session:
+            flash("Sessão expirada ou não iniciada. Faça login.", "erro")
+            return redirect(url_for("login"))
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def exigir_permissao(permissao):
+    def decorador(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            user = session.get("utilizador")
+            if not user:
+                return redirect(url_for("login"))
+            if not tem_permissao(user, permissao):
+                with get_db() as conn:
+                    registar_auditoria(
+                        conn,
+                        "seguranca",
+                        permissao,
+                        "ACESSO_NEGADO",
+                        None,
+                        {"perfil": user.get("perfil"), "rota": request.path},
+                        user.get("username"),
+                    )
+                flash("ACESSO BLOQUEADO: A sua credencial não tem autorização para esta função.", "erro")
+                return redirect(url_for("painel"))
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorador
+
+
+# ==============================================================================
+# CAMADA 1: TEMPLATE ÚNICO EM PRETO SÓLIDO (#000000) E BLOQUEIOS A CINZA
+# ==============================================================================
+BASE_HTML = """
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+    <meta charset="UTF-8">
+    <title>{{ titulo }} — CMS Energia Corporativo</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        html, body, header, nav, main, section, table, tr, th, td, input, select, textarea, button, .topbar, .card, .alert {
+            background-color: #000000;
+            color: #ffffff;
+        }
+        body {
+            font-family: Arial, Helvetica, sans-serif;
+            font-size: 13px;
+            line-height: 1.4;
+        }
+        .topbar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 12px 18px;
+            border-bottom: 1px solid #ffffff;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+        .nav-links {
+            display: flex;
+            gap: 12px;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+        .nav-links a {
+            color: #ffffff;
+            text-decoration: none;
+            font-weight: bold;
+            padding: 4px 8px;
+            border: 1px solid #ffffff;
+        }
+        .nav-links a:hover {
+            background-color: #ffffff;
+            color: #000000;
+        }
+        .nav-bloqueado {
+            color: #555555 !important;
+            border: 1px solid #333333 !important;
+            padding: 4px 8px;
+            font-weight: bold;
+            cursor: not-allowed;
+            user-select: none;
+        }
+        .container {
+            max-width: 1360px;
+            margin: 16px auto;
+            padding: 0 16px;
+        }
+        .card {
+            border: 1px solid #ffffff;
+            padding: 14px;
+            margin-bottom: 16px;
+        }
+        .card-bloqueado {
+            border: 1px solid #333333;
+            padding: 14px;
+            margin-bottom: 16px;
+            color: #555555;
+        }
+        .card-bloqueado h2, .card-bloqueado label, .card-bloqueado p {
+            color: #555555;
+            border-color: #333333;
+        }
+        .card h2 {
+            font-size: 15px;
+            margin-bottom: 10px;
+            border-bottom: 1px solid #ffffff;
+            padding-bottom: 6px;
+        }
+        .grid-form {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+            gap: 10px;
+        }
+        label {
+            display: block;
+            font-size: 12px;
+            margin-bottom: 4px;
+        }
+        input, select {
+            width: 100%;
+            padding: 7px;
+            border: 1px solid #ffffff;
+            font-size: 13px;
+        }
+        button {
+            padding: 8px 14px;
+            border: 1px solid #ffffff;
+            font-weight: bold;
+            cursor: pointer;
+        }
+        button:hover:not(:disabled) {
+            background-color: #ffffff;
+            color: #000000;
+        }
+        /* Campos e botões bloqueados para outras funções ficam em cinza escuro e desativados */
+        input:disabled, select:disabled, button:disabled, .btn-cinza {
+            background-color: #000000 !important;
+            color: #555555 !important;
+            border: 1px solid #333333 !important;
+            cursor: not-allowed !important;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 8px;
+        }
+        th, td {
+            border: 1px solid #ffffff;
+            padding: 7px 8px;
+            text-align: left;
+            font-size: 12px;
+        }
+        .alert {
+            border: 1px solid #ffffff;
+            padding: 10px;
+            margin-bottom: 12px;
+            font-weight: bold;
+        }
+        .inline-form {
+            display: flex;
+            gap: 6px;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        .inline-form input, .inline-form select {
+            width: auto;
+            padding: 4px 6px;
+        }
+        .badge-funcao {
+            border: 1px solid #ffffff;
+            padding: 3px 8px;
+            font-size: 12px;
+        }
+    </style>
+</head>
+<body>
+    {% if user %}
+    <header class="topbar">
+        <nav class="nav-links">
+            <a href="{{ url_for('painel') }}">Painel Operacional</a>
+
+            {% if pode('gerir_faturas') or pode('ver_contratos') %}
+                <a href="{{ url_for('faturacao') }}">Vendas &amp; Faturação</a>
+            {% else %}
+                <span class="nav-bloqueado" title="Bloqueado para a sua função">Vendas &amp; Faturação [Bloqueado]</span>
+            {% endif %}
+
+            {% if pode('gerir_contadores') %}
+                <a href="{{ url_for('ativos') }}">Contadores &amp; Stock</a>
+            {% else %}
+                <span class="nav-bloqueado" title="Bloqueado para a sua função">Contadores &amp; Stock [Bloqueado]</span>
+            {% endif %}
+
+            {% if pode('ver_produtividade') or pode('ver_auditoria') %}
+                <a href="{{ url_for('relatorios') }}">Relatórios &amp; Auditoria</a>
+            {% else %}
+                <span class="nav-bloqueado" title="Bloqueado para a sua função">Relatórios &amp; Auditoria [Bloqueado]</span>
+            {% endif %}
+
+            {% if pode('gerir_utilizadores') %}
+                <a href="{{ url_for('utilizadores') }}">Credenciais &amp; Funcionários</a>
+            {% endif %}
+
+            <a href="{{ url_for('logout') }}">Sair</a>
+        </nav>
+        <div class="badge-funcao">
+            {{ user.nome_completo }} | Função: <strong>{{ user.perfil }}</strong>
+        </div>
+    </header>
+    {% endif %}
+
+    <main class="container">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for cat, msg in messages %}
+                    <div class="alert">[{{ cat.upper() }}] {{ msg }}</div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+        {{ conteudo|safe }}
+    </main>
+</body>
+</html>
+"""
+
+
+def render_pagina(titulo, conteudo_html, **ctx):
+    rendered_inner = render_template_string(conteudo_html, **ctx)
+    return render_template_string(BASE_HTML, titulo=titulo, conteudo=rendered_inner, **ctx)
+
+
+# ==============================================================================
+# CAMADA 2 & 3: ROTAS E REGRAS DE NEGÓCIO
+# ==============================================================================
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = (request.form.get("username") or "").strip().lower()
+        senha = request.form.get("senha") or ""
+        with get_db() as conn:
+            cur = conn.execute("SELECT * FROM utilizadores WHERE username = ? AND ativo = 1", (username,))
+            u = cur.fetchone()
+            if u and check_password_hash(u["senha_hash"], senha):
+                session["utilizador"] = {
+                    "id": u["id"],
+                    "username": u["username"],
+                    "nome_completo": u["nome_completo"],
+                    "perfil": u["perfil"],
+                    "asc_zona": u["asc_zona"],
+                }
+                registar_auditoria(conn, "utilizadores", u["username"], "LOGIN", None, {"perfil": u["perfil"]}, u["username"])
+                return redirect(url_for("painel"))
+        flash("Credencial inválida ou utilizador desativado.", "erro")
+
+    html = """
+    <section class="card" style="max-width: 420px; margin: 60px auto;">
+        <h2>Acesso Corporativo — CMS Energia</h2>
+        <form method="post">
+            <div style="margin-bottom: 10px;">
+                <label>Utilizador (Credencial)</label>
+                <input name="username" type="text" required autofocus>
+            </div>
+            <div style="margin-bottom: 14px;">
+                <label>Senha</label>
+                <input name="senha" type="password" required>
+            </div>
+            <button type="submit">Entrar no Sistema</button>
+        </form>
+    </section>
+    """
+    return render_pagina("Login", html)
+
+
+@app.route("/logout")
+@login_obrigatorio
+def logout():
+    session.clear()
+    flash("Sessão encerrada com segurança.", "ok")
+    return redirect(url_for("login"))
+
+
+@app.route("/")
+@login_obrigatorio
+def painel():
+    user = session["utilizador"]
+    with get_db() as conn:
+        if user["perfil"] == "operador_ot":
+            ots = conn.execute(
+                """
+                SELECT ot.*, c.numero_contrato FROM ordens_trabalho ot
+                JOIN contratos c ON c.id = ot.contrato_id
+                WHERE ot.lancado_por = ? ORDER BY ot.id DESC LIMIT 100
+                """,
+                (user["username"],),
+            ).fetchall()
+            prod = conn.execute(
+                """
+                SELECT lancado_por, COUNT(*) AS total,
+                       SUM(CASE WHEN estado='Concluida' THEN 1 ELSE 0 END) AS concluidas,
+                       SUM(CASE WHEN estado='Devolvida' THEN 1 ELSE 0 END) AS devolvidas
+                FROM ordens_trabalho
+                WHERE date(data_abertura) = date('now', 'localtime') AND lancado_por = ?
+                GROUP BY lancado_por
+                """,
+                (user["username"],),
+            ).fetchall()
+        else:
+            ots = conn.execute(
+                """
+                SELECT ot.*, c.numero_contrato FROM ordens_trabalho ot
+                JOIN contratos c ON c.id = ot.contrato_id
+                ORDER BY ot.id DESC LIMIT 100
+                """
+            ).fetchall()
+            prod = conn.execute(
+                """
+                SELECT lancado_por, COUNT(*) AS total,
+                       SUM(CASE WHEN estado='Concluida' THEN 1 ELSE 0 END) AS concluidas,
+                       SUM(CASE WHEN estado='Devolvida' THEN 1 ELSE 0 END) AS devolvidas
+                FROM ordens_trabalho
+                WHERE date(data_abertura) = date('now', 'localtime')
+                GROUP BY lancado_por ORDER BY total DESC
+                """
+            ).fetchall()
+
+    pode_lancar = tem_permissao(user, "lancar_ot")
+    pode_validar = tem_permissao(user, "validar_ot")
+
+    html = """
+    <section class="card">
+        <h2>Resumo do Posto de Trabalho — {{ descricao_perfis[user.perfil] }}</h2>
+        <p>Zona/ASC: <strong>{{ user.asc_zona or 'Geral' }}</strong> | Meta Diária OTs: <strong>{{ meta_diaria }}</strong></p>
+    </section>
+
+    {% if pode('ver_produtividade') %}
+    <section class="card">
+        <h2>Produtividade Diária de OTs</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>Funcionário</th>
+                    <th>Lançadas Hoje</th>
+                    <th>Concluídas</th>
+                    <th>Devolvidas</th>
+                    <th>% Meta</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for p in prod %}
+                <tr>
+                    <td>{{ p.lancado_por }}</td>
+                    <td>{{ p.total }}</td>
+                    <td>{{ p.concluidas }}</td>
+                    <td>{{ p.devolvidas }}</td>
+                    <td>{{ ((p.total / meta_diaria) * 100) | round(1) }}%</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="5">Sem OTs lançadas hoje.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    {% endif %}
+
+    <!-- Bloco de Lançamento de OT: fica ativo apenas para quem tem permissão; para Vendas/Auditor fica bloqueado a cinza -->
+    <section class="{{ 'card' if pode_lancar else 'card-bloqueado' }}">
+        <h2>Lançamento de Ordem de Trabalho (OT) {% if not pode_lancar %}[FUNÇÃO BLOQUEADA PARA O SEU CARGO]{% endif %}</h2>
+        <form method="post" action="{{ url_for('nova_ot') }}" class="grid-form">
+            <div>
+                <label>Número da OT</label>
+                <input name="numero_ot" required {{ '' if pode_lancar else 'disabled' }}>
+            </div>
+            <div>
+                <label>Número do Contrato</label>
+                <input name="numero_contrato" placeholder="Ex: CTR-2026-001" required {{ '' if pode_lancar else 'disabled' }}>
+            </div>
+            <div>
+                <label>Tipo de Serviço</label>
+                <select name="tipo_servico" {{ '' if pode_lancar else 'disabled' }}>
+                    <option value="Inspecao">Inspecao</option>
+                    <option value="Ligacao_Nova">Ligacao_Nova</option>
+                    <option value="Troca_Contador">Troca_Contador</option>
+                    <option value="Corte">Corte</option>
+                    <option value="Religacao">Religacao</option>
+                    <option value="Manutencao">Manutencao</option>
+                </select>
+            </div>
+            <div>
+                <label>Código de Anomalia</label>
+                <input name="codigo_anomalia" value="SEM_ANOMALIA" {{ '' if pode_lancar else 'disabled' }}>
+            </div>
+            <div>
+                <label>Contador Instalado (Série)</label>
+                <input name="contador_instalado" {{ '' if pode_lancar else 'disabled' }}>
+            </div>
+            <div>
+                <label>Contador Retirado (Série)</label>
+                <input name="contador_retirado" {{ '' if pode_lancar else 'disabled' }}>
+            </div>
+            <div>
+                <label>Leitura Registada</label>
+                <input name="leitura" type="number" step="0.01" {{ '' if pode_lancar else 'disabled' }}>
+            </div>
+            <div>
+                <label>Selos Aplicados</label>
+                <input name="selos" {{ '' if pode_lancar else 'disabled' }}>
+            </div>
+            <div style="grid-column: 1 / -1;">
+                <label>Observações Técnicas</label>
+                <input name="observacoes" {{ '' if pode_lancar else 'disabled' }}>
+            </div>
+            <div style="grid-column: 1 / -1;">
+                <button type="submit" {{ '' if pode_lancar else 'disabled' }}>Registar OT</button>
+            </div>
+        </form>
+    </section>
+
+    <section class="card">
+        <h2>Ordens de Trabalho Recentes</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>OT</th>
+                    <th>Contrato</th>
+                    <th>Serviço</th>
+                    <th>Anomalia</th>
+                    <th>Estado</th>
+                    <th>Operador</th>
+                    <th>Validação (Supervisor / Inspetor)</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for ot in ots %}
+                <tr>
+                    <td>{{ ot.numero_ot }}</td>
+                    <td>{{ ot.numero_contrato }}</td>
+                    <td>{{ ot.tipo_servico }}</td>
+                    <td>{{ ot.codigo_anomalia }}</td>
+                    <td>{{ ot.estado }}</td>
+                    <td>{{ ot.lancado_por }}</td>
+                    <td>
+                        <form method="post" action="{{ url_for('alterar_estado_ot', numero_ot=ot.numero_ot) }}" class="inline-form">
+                            <select name="novo_estado" {{ '' if pode_validar else 'disabled' }}>
+                                <option value="Concluida">Concluida</option>
+                                <option value="Devolvida">Devolvida</option>
+                                <option value="Cancelada">Cancelada</option>
+                            </select>
+                            <input name="motivo" placeholder="Motivo" {{ '' if pode_validar else 'disabled' }}>
+                            <button type="submit" {{ '' if pode_validar else 'disabled' }}>Aplicar</button>
+                        </form>
+                    </td>
+                </tr>
+                {% else %}
+                <tr><td colspan="7">Nenhuma OT registada.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    """
+    return render_pagina(
+        "Painel Operacional",
+        html,
+        ots=ots,
+        prod=prod,
+        pode_lancar=pode_lancar,
+        pode_validar=pode_validar,
+    )
+
+
+@app.route("/ot/nova", methods=["POST"])
+@login_obrigatorio
+@exigir_permissao("lancar_ot")
+def nova_ot():
+    user = session["utilizador"]
+    numero_ot = (request.form.get("numero_ot") or "").strip()
+    numero_contrato = (request.form.get("numero_contrato") or "").strip()
+    tipo_servico = (request.form.get("tipo_servico") or "").strip()
+    codigo_anomalia = (request.form.get("codigo_anomalia") or "SEM_ANOMALIA").strip() or "SEM_ANOMALIA"
+    cnt_inst_serie = (request.form.get("contador_instalado") or "").strip()
+    cnt_ret_serie = (request.form.get("contador_retirado") or "").strip()
+    leitura_raw = (request.form.get("leitura") or "").strip()
+    selos = (request.form.get("selos") or "").strip()
+    observacoes = (request.form.get("observacoes") or "").strip()
+
+    if not numero_ot or not numero_contrato:
+        flash("Número da OT e do Contrato são obrigatórios.", "erro")
+        return redirect(url_for("painel"))
+
+    if codigo_anomalia != "SEM_ANOMALIA" and not observacoes:
+        flash("Para OTs com anomalia, as observações são obrigatórias.", "erro")
+        return redirect(url_for("painel"))
+
+    leitura = float(leitura_raw) if leitura_raw else None
+
+    with get_db() as conn:
+        if conn.execute("SELECT id FROM ordens_trabalho WHERE numero_ot = ?", (numero_ot,)).fetchone():
+            flash(f"A OT {numero_ot} já existe no sistema.", "erro")
+            return redirect(url_for("painel"))
+
+        contrato = conn.execute("SELECT * FROM contratos WHERE numero_contrato = ?", (numero_contrato,)).fetchone()
+        if not contrato:
+            flash(f"Contrato {numero_contrato} não encontrado.", "erro")
+            return redirect(url_for("painel"))
+
+        cnt_inst_id = None
+        if cnt_inst_serie:
+            cnt = conn.execute("SELECT * FROM contadores WHERE numero_serie = ?", (cnt_inst_serie,)).fetchone()
+            if not cnt or cnt["estado"] not in ("Em_Stock", "Alocado_Tecnico"):
+                flash(f"Contador instalado {cnt_inst_serie} inválido ou indisponível.", "erro")
+                return redirect(url_for("painel"))
+            cnt_inst_id = cnt["id"]
+            conn.execute(
+                "UPDATE contadores SET estado='Instalado', ultima_leitura=COALESCE(?, ultima_leitura), atualizado_em=CURRENT_TIMESTAMP WHERE id=?",
+                (leitura, cnt_inst_id),
+            )
+            conn.execute("UPDATE contratos SET contador_atual_id=?, estado='Ativo' WHERE id=?", (cnt_inst_id, contrato["id"]))
+
+        cnt_ret_id = None
+        if cnt_ret_serie:
+            cnt_r = conn.execute("SELECT * FROM contadores WHERE numero_serie = ?", (cnt_ret_serie,)).fetchone()
+            if not cnt_r:
+                flash(f"Contador retirado {cnt_ret_serie} não encontrado.", "erro")
+                return redirect(url_for("painel"))
+            cnt_ret_id = cnt_r["id"]
+            estado_ret = "Avariado" if codigo_anomalia != "SEM_ANOMALIA" else "Retirado"
+            conn.execute(
+                "UPDATE contadores SET estado=?, ultima_leitura=COALESCE(?, ultima_leitura), atualizado_em=CURRENT_TIMESTAMP WHERE id=?",
+                (estado_ret, leitura, cnt_ret_id),
+            )
+
+        conn.execute(
+            """
+            INSERT INTO ordens_trabalho (
+                numero_ot, contrato_id, tipo_servico, codigo_anomalia,
+                contador_retirado_id, contador_instalado_id, leitura_registada,
+                selos_aplicados, observacoes, estado, lancado_por, data_conclusao
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Concluida', ?, CURRENT_TIMESTAMP)
+            """,
+            (
+                numero_ot, contrato["id"], tipo_servico, codigo_anomalia,
+                cnt_ret_id, cnt_inst_id, leitura, selos or None, observacoes or None, user["username"],
+            ),
+        )
+        registar_auditoria(
+            conn, "ordens_trabalho", numero_ot, "CRIAR_OT", None,
+            {"contrato": numero_contrato, "servico": tipo_servico, "anomalia": codigo_anomalia},
+            user["username"],
+        )
+
+    flash(f"OT {numero_ot} registada com sucesso.", "ok")
+    return redirect(url_for("painel"))
+
+
+@app.route("/ot/<numero_ot>/estado", methods=["POST"])
+@login_obrigatorio
+@exigir_permissao("validar_ot")
+def alterar_estado_ot(numero_ot):
+    user = session["utilizador"]
+    novo_estado = (request.form.get("novo_estado") or "").strip()
+    motivo = (request.form.get("motivo") or "").strip()
+
+    if novo_estado in ("Devolvida", "Cancelada") and not motivo:
+        flash("Informe o motivo ao devolver ou cancelar a OT.", "erro")
+        return redirect(url_for("painel"))
+
+    with get_db() as conn:
+        ot = conn.execute("SELECT * FROM ordens_trabalho WHERE numero_ot = ?", (numero_ot,)).fetchone()
+        if not ot:
+            flash("OT não encontrada.", "erro")
+            return redirect(url_for("painel"))
+        conn.execute(
+            """
+            UPDATE ordens_trabalho
+            SET estado = ?, validado_por = ?, observacoes = COALESCE(NULLIF(?, ''), observacoes)
+            WHERE id = ?
+            """,
+            (novo_estado, user["username"], motivo, ot["id"]),
+        )
+        registar_auditoria(
+            conn, "ordens_trabalho", numero_ot, f"ESTADO_{novo_estado.upper()}",
+            {"estado": ot["estado"]}, {"estado": novo_estado, "motivo": motivo}, user["username"],
+        )
+
+    flash(f"OT {numero_ot} atualizada para {novo_estado}.", "ok")
+    return redirect(url_for("painel"))
+
+
+# ==============================================================================
+# MÓDULO EXCLUSIVO DE VENDAS, CONTRATOS E FATURAÇÃO
+# ==============================================================================
+@app.route("/faturacao", methods=["GET", "POST"])
+@login_obrigatorio
+def faturacao():
+    user = session["utilizador"]
+    if not (tem_permissao(user, "gerir_faturas") or tem_permissao(user, "ver_contratos")):
+        flash("Acesso restrito ao departamento de Vendas e Faturação.", "erro")
+        return redirect(url_for("painel"))
+
+    pode_faturar = tem_permissao(user, "gerir_faturas")
+
+    if request.method == "POST":
+        if not pode_faturar:
+            flash("A sua credencial apenas permite consulta, sem alteração financeira.", "erro")
+            return redirect(url_for("faturacao"))
+
+        numero_contrato = (request.form.get("numero_contrato") or "").strip()
+        referencia_doc = (request.form.get("referencia_doc") or "").strip()
+        tipo_movimento = (request.form.get("tipo_movimento") or "").strip()
+        valor = float(request.form.get("valor") or 0)
+        estado = (request.form.get("estado") or "Pago").strip()
+
+        with get_db() as conn:
+            ctr = conn.execute("SELECT id FROM contratos WHERE numero_contrato = ?", (numero_contrato,)).fetchone()
+            if not ctr:
+                flash("Contrato não encontrado.", "erro")
+                return redirect(url_for("faturacao"))
+            if conn.execute("SELECT id FROM faturas_movimentos WHERE referencia_doc = ?", (referencia_doc,)).fetchone():
+                flash("Referência de fatura/recibo já registada.", "erro")
+                return redirect(url_for("faturacao"))
+
+            conn.execute(
+                """
+                INSERT INTO faturas_movimentos (contrato_id, referencia_doc, tipo_movimento, valor, estado, registado_por)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (ctr["id"], referencia_doc, tipo_movimento, valor, estado, user["username"]),
+            )
+            registar_auditoria(
+                conn, "faturas_movimentos", referencia_doc, "LANCAR_FINANCEIRO", None,
+                {"contrato": numero_contrato, "tipo": tipo_movimento, "valor": valor, "estado": estado},
+                user["username"],
+            )
+        flash(f"Documento {referencia_doc} registado com sucesso.", "ok")
+        return redirect(url_for("faturacao"))
+
+    with get_db() as conn:
+        movimentos = conn.execute(
+            """
+            SELECT fm.*, c.numero_contrato, cl.nome AS cliente_nome
+            FROM faturas_movimentos fm
+            JOIN contratos c ON c.id = fm.contrato_id
+            JOIN clientes cl ON cl.id = c.cliente_id
+            ORDER BY fm.id DESC LIMIT 100
+            """
+        ).fetchall()
+        contratos = conn.execute(
+            """
+            SELECT c.*, cl.nome AS cliente_nome, pf.asc_zona
+            FROM contratos c
+            JOIN clientes cl ON cl.id = c.cliente_id
+            JOIN pontos_fornecimento pf ON pf.id = c.ponto_id
+            ORDER BY c.id DESC LIMIT 100
+            """
+        ).fetchall()
+
+    html = """
+    <section class="{{ 'card' if pode_faturar else 'card-bloqueado' }}">
+        <h2>Registo de Faturas, Pagamentos e Recargas {% if not pode_faturar %}[APENAS LEITURA]{% endif %}</h2>
+        <form method="post" class="grid-form">
+            <div>
+                <label>Número do Contrato</label>
+                <input name="numero_contrato" placeholder="Ex: CTR-2026-001" required {{ '' if pode_faturar else 'disabled' }}>
+            </div>
+            <div>
+                <label>Referência / Nº Recibo</label>
+                <input name="referencia_doc" placeholder="Ex: REC-2026-0001" required {{ '' if pode_faturar else 'disabled' }}>
+            </div>
+            <div>
+                <label>Tipo de Movimento</label>
+                <select name="tipo_movimento" {{ '' if pode_faturar else 'disabled' }}>
+                    <option value="Pagamento">Pagamento</option>
+                    <option value="Recarga">Recarga</option>
+                    <option value="Fatura">Fatura</option>
+                    <option value="Multa_Anomalia">Multa_Anomalia</option>
+                    <option value="Ajuste">Ajuste</option>
+                </select>
+            </div>
+            <div>
+                <label>Valor (MZN)</label>
+                <input name="valor" type="number" step="0.01" min="0" required {{ '' if pode_faturar else 'disabled' }}>
+            </div>
+            <div>
+                <label>Estado</label>
+                <select name="estado" {{ '' if pode_faturar else 'disabled' }}>
+                    <option value="Pago">Pago</option>
+                    <option value="Pendente">Pendente</option>
+                    <option value="Cancelado">Cancelado</option>
+                </select>
+            </div>
+            <div style="grid-column: 1 / -1;">
+                <button type="submit" {{ '' if pode_faturar else 'disabled' }}>Registar Movimento Financeiro</button>
+            </div>
+        </form>
+    </section>
+
+    <section class="card">
+        <h2>Movimentos Financeiros Recentes</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>Referência</th>
+                    <th>Contrato</th>
+                    <th>Cliente</th>
+                    <th>Tipo</th>
+                    <th>Valor (MZN)</th>
+                    <th>Estado</th>
+                    <th>Registado Por</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for m in movimentos %}
+                <tr>
+                    <td>{{ m.referencia_doc }}</td>
+                    <td>{{ m.numero_contrato }}</td>
+                    <td>{{ m.cliente_nome }}</td>
+                    <td>{{ m.tipo_movimento }}</td>
+                    <td>{{ m.valor }}</td>
+                    <td>{{ m.estado }}</td>
+                    <td>{{ m.registado_por }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="7">Sem movimentos registados.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+
+    <section class="card">
+        <h2>Contratos Ativos</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>Contrato</th>
+                    <th>Cliente</th>
+                    <th>Tarifa</th>
+                    <th>Zona</th>
+                    <th>Estado</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for c in contratos %}
+                <tr>
+                    <td>{{ c.numero_contrato }}</td>
+                    <td>{{ c.cliente_nome }}</td>
+                    <td>{{ c.tarifa }}</td>
+                    <td>{{ c.asc_zona }}</td>
+                    <td>{{ c.estado }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    """
+    return render_pagina("Vendas e Faturação", html, movimentos=movimentos, contratos=contratos, pode_faturar=pode_faturar)
+
+
+# ==============================================================================
+# MÓDULO DE CONTADORES E STOCK
+# ==============================================================================
+@app.route("/ativos", methods=["GET", "POST"])
+@login_obrigatorio
+@exigir_permissao("gerir_contadores")
+def ativos():
+    user = session["utilizador"]
+    if request.method == "POST":
+        serie = (request.form.get("numero_serie") or "").strip()
+        with get_db() as conn:
+            cnt = conn.execute("SELECT * FROM contadores WHERE numero_serie = ?", (serie,)).fetchone()
+            if not cnt or cnt["estado"] != "Em_Stock":
+                flash("Contador não encontrado ou não está Em_Stock.", "erro")
+            else:
+                conn.execute("UPDATE contadores SET estado='Alocado_Tecnico', atualizado_em=CURRENT_TIMESTAMP WHERE id=?", (cnt["id"],))
+                registar_auditoria(conn, "contadores", serie, "ALOCAR_TECNICO", {"estado": "Em_Stock"}, {"estado": "Alocado_Tecnico"}, user["username"])
+                flash(f"Contador {serie} alocado ao técnico.", "ok")
+        return redirect(url_for("ativos"))
+
+    with get_db() as conn:
+        contadores = conn.execute("SELECT * FROM contadores ORDER BY atualizado_em DESC LIMIT 100").fetchall()
+        stock = conn.execute("SELECT * FROM materiais_stock ORDER BY asc_zona, codigo_item").fetchall()
+
+    html = """
+    <section class="card">
+        <h2>Alocar Contador em Stock ao Técnico</h2>
+        <form method="post" class="inline-form">
+            <input name="numero_serie" placeholder="Número de série" required>
+            <button type="submit">Alocar</button>
+        </form>
+    </section>
+    <section class="card">
+        <h2>Contadores</h2>
+        <table>
+            <thead><tr><th>Série</th><th>Modelo</th><th>Tipo</th><th>Estado</th><th>Última Leitura</th></tr></thead>
+            <tbody>
+                {% for c in contadores %}
+                <tr><td>{{ c.numero_serie }}</td><td>{{ c.modelo }}</td><td>{{ c.tipo }}</td><td>{{ c.estado }}</td><td>{{ c.ultima_leitura }}</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    <section class="card">
+        <h2>Stock de Materiais</h2>
+        <table>
+            <thead><tr><th>Código</th><th>Descrição</th><th>Unidade</th><th>Quantidade</th><th>Zona</th></tr></thead>
+            <tbody>
+                {% for s in stock %}
+                <tr><td>{{ s.codigo_item }}</td><td>{{ s.descricao }}</td><td>{{ s.unidade }}</td><td>{{ s.quantidade_disponivel }}</td><td>{{ s.asc_zona }}</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    """
+    return render_pagina("Contadores e Stock", html, contadores=contadores, stock=stock)
+
+
+# ==============================================================================
+# MÓDULO DE RELATÓRIOS E AUDITORIA
+# ==============================================================================
+@app.route("/relatorios")
+@login_obrigatorio
+def relatorios():
+    user = session["utilizador"]
+    if not (tem_permissao(user, "ver_produtividade") or tem_permissao(user, "ver_auditoria")):
+        flash("Sem acesso a relatórios.", "erro")
+        return redirect(url_for("painel"))
+
+    with get_db() as conn:
+        logs = []
+        if tem_permissao(user, "ver_auditoria"):
+            logs = conn.execute("SELECT * FROM auditoria_logs ORDER BY id DESC LIMIT 150").fetchall()
+
+    html = """
+    <section class="card">
+        <h2>Exportação de Dados Corporativos</h2>
+        {% if pode('exportar_dados') %}
+            <a href="{{ url_for('exportar_csv') }}"><button type="button">Exportar OTs (CSV)</button></a>
+        {% else %}
+            <button type="button" disabled>Exportar OTs (CSV) [Bloqueado]</button>
+        {% endif %}
+    </section>
+
+    {% if pode('ver_auditoria') %}
+    <section class="card">
+        <h2>Registo Imutável de Auditoria</h2>
+        <table>
+            <thead><tr><th>Data/Hora</th><th>Funcionário</th><th>Entidade</th><th>Chave</th><th>Ação</th><th>Detalhes</th></tr></thead>
+            <tbody>
+                {% for l in logs %}
+                <tr>
+                    <td>{{ l.data_hora }}</td>
+                    <td>{{ l.executado_por }}</td>
+                    <td>{{ l.entidade }}</td>
+                    <td>{{ l.chave_entidade }}</td>
+                    <td>{{ l.acao }}</td>
+                    <td>{{ l.dados_depois or '-' }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    {% endif %}
+    """
+    return render_pagina("Relatórios e Auditoria", html, logs=logs)
+
+
+@app.route("/relatorios/exportar.csv")
+@login_obrigatorio
+@exigir_permissao("exportar_dados")
+def exportar_csv():
+    with get_db() as conn:
+        ots = conn.execute(
+            """
+            SELECT ot.numero_ot, c.numero_contrato, ot.tipo_servico, ot.codigo_anomalia,
+                   ot.leitura_registada, ot.estado, ot.lancado_por, ot.validado_por, ot.data_abertura
+            FROM ordens_trabalho ot JOIN contratos c ON c.id = ot.contrato_id
+            ORDER BY ot.id DESC LIMIT 5000
+            """
+        ).fetchall()
+    out = io.StringIO()
+    w = csv.writer(out, delimiter=";")
+    w.writerow(["numero_ot", "contrato", "servico", "anomalia", "leitura", "estado", "operador", "validado_por", "data"])
+    for r in ots:
+        w.writerow(list(r))
+    return Response(out.getvalue(), mimetype="text/csv; charset=utf-8", headers={"Content-Disposition": "attachment; filename=cms_energia_ots.csv"})
+
+
+# ==============================================================================
+# MÓDULO EXCLUSIVO DO ADMINISTRADOR: NOMEAR CREDENCIAIS DOS FUNCIONÁRIOS
+# ==============================================================================
+@app.route("/utilizadores", methods=["GET", "POST"])
+@login_obrigatorio
+@exigir_permissao("gerir_utilizadores")
+def utilizadores():
+    admin_user = session["utilizador"]
+    if request.method == "POST":
+        acao = request.form.get("acao")
+        with get_db() as conn:
+            if acao == "criar":
+                username = (request.form.get("username") or "").strip().lower()
+                nome = (request.form.get("nome_completo") or "").strip()
+                senha = request.form.get("senha") or ""
+                perfil = (request.form.get("perfil") or "").strip()
+                zona = (request.form.get("asc_zona") or "").strip()
+
+                if not username or not nome or len(senha) < 6 or perfil not in PERMISSOES_POR_PERFIL:
+                    flash("Preencha todos os campos corretamente (senha mínima de 6 caracteres).", "erro")
+                elif conn.execute("SELECT id FROM utilizadores WHERE username = ?", (username,)).fetchone():
+                    flash(f"A credencial '{username}' já existe.", "erro")
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO utilizadores (username, nome_completo, senha_hash, perfil, asc_zona, ativo)
+                        VALUES (?, ?, ?, ?, ?, 1)
+                        """,
+                        (username, nome, generate_password_hash(senha), perfil, zona or "Geral"),
+                    )
+                    registar_auditoria(
+                        conn, "utilizadores", username, "CRIAR_CREDENCIAL", None,
+                        {"nome": nome, "perfil": perfil, "zona": zona}, admin_user["username"],
+                    )
+                    flash(f"Credencial '{username}' ({perfil}) criada com sucesso.", "ok")
+
+            elif acao == "alternar_estado":
+                uid = int(request.form.get("user_id"))
+                alvo = conn.execute("SELECT * FROM utilizadores WHERE id = ?", (uid,)).fetchone()
+                if alvo and alvo["username"] != "admin":
+                    novo_ativo = 0 if alvo["ativo"] == 1 else 1
+                    conn.execute("UPDATE utilizadores SET ativo = ? WHERE id = ?", (novo_ativo, uid))
+                    registar_auditoria(
+                        conn, "utilizadores", alvo["username"], "ALTERAR_ESTADO_CONTA",
+                        {"ativo": alvo["ativo"]}, {"ativo": novo_ativo}, admin_user["username"],
+                    )
+                    flash(f"Estado da conta '{alvo['username']}' atualizado.", "ok")
+
+            elif acao == "redefinir_senha":
+                uid = int(request.form.get("user_id"))
+                nova_senha = request.form.get("nova_senha") or ""
+                alvo = conn.execute("SELECT * FROM utilizadores WHERE id = ?", (uid,)).fetchone()
+                if alvo and len(nova_senha) >= 6:
+                    conn.execute("UPDATE utilizadores SET senha_hash = ? WHERE id = ?", (generate_password_hash(nova_senha), uid))
+                    registar_auditoria(conn, "utilizadores", alvo["username"], "REDEFINIR_SENHA", None, {"alterado": True}, admin_user["username"])
+                    flash(f"Senha de '{alvo['username']}' atualizada.", "ok")
+                else:
+                    flash("A nova senha deve ter pelo menos 6 caracteres.", "erro")
+
+        return redirect(url_for("utilizadores"))
+
+    with get_db() as conn:
+        lista = conn.execute("SELECT * FROM utilizadores ORDER BY id ASC").fetchall()
+
+    html = """
+    <section class="card">
+        <h2>Criar Credencial para Funcionário</h2>
+        <form method="post" class="grid-form">
+            <input type="hidden" name="acao" value="criar">
+            <div>
+                <label>Nome Completo do Funcionário</label>
+                <input name="nome_completo" required>
+            </div>
+            <div>
+                <label>Utilizador (Login)</label>
+                <input name="username" placeholder="ex: joao.vendas" required>
+            </div>
+            <div>
+                <label>Senha Inicial (mín. 6 dígitos)</label>
+                <input name="senha" type="password" required>
+            </div>
+            <div>
+                <label>Função / Departamento</label>
+                <select name="perfil" required>
+                    {% for chave, desc in descricao_perfis.items() %}
+                    <option value="{{ chave }}">{{ desc }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label>ASC / Zona de Trabalho</label>
+                <input name="asc_zona" placeholder="Ex: ASC Boane">
+            </div>
+            <div style="grid-column: 1 / -1;">
+                <button type="submit">Atribuir Credencial ao Funcionário</button>
+            </div>
+        </form>
+    </section>
+
+    <section class="card">
+        <h2>Credenciais Registadas na Empresa</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>Utilizador</th>
+                    <th>Funcionário</th>
+                    <th>Função</th>
+                    <th>Zona</th>
+                    <th>Estado</th>
+                    <th>Ações de Controlo</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for u in lista %}
+                <tr>
+                    <td>{{ u.username }}</td>
+                    <td>{{ u.nome_completo }}</td>
+                    <td>{{ descricao_perfis[u.perfil] }}</td>
+                    <td>{{ u.asc_zona or '-' }}</td>
+                    <td>{{ 'Ativo' if u.ativo == 1 else 'Bloqueado' }}</td>
+                    <td>
+                        {% if u.username != 'admin' %}
+                        <form method="post" class="inline-form" style="margin-bottom: 4px;">
+                            <input type="hidden" name="acao" value="alternar_estado">
+                            <input type="hidden" name="user_id" value="{{ u.id }}">
+                            <button type="submit">{{ 'Desativar' if u.ativo == 1 else 'Ativar' }}</button>
+                        </form>
+                        <form method="post" class="inline-form">
+                            <input type="hidden" name="acao" value="redefinir_senha">
+                            <input type="hidden" name="user_id" value="{{ u.id }}">
+                            <input name="nova_senha" type="password" placeholder="Nova senha" required>
+                            <button type="submit">Mudar Senha</button>
+                        </form>
+                        {% else %}
+                        <span>Conta Principal</span>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    """
+    return render_pagina("Credenciais e Funcionários", html, lista=lista)
+
+
+if __name__ == "__main__":
+    init_db()
+    app.run(host=HOST, port=PORT, debug=False)
